@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 📊 scripts/status.sh - health check (v2.5.0)
+# 📊 scripts/status.sh - health check (v2.5.1)
 # Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 . "$ROOT_DIR/lib/detect.sh"
 
 op_banner
@@ -25,7 +25,7 @@ esac
 echo "🛡️  Watchdog      : $(systemctl is-active op-optimizer-watchdog.timer 2>/dev/null || echo unknown)"
 
 echo
-echo "🔌 Protected ports:"
+echo "🔌 Protected ports (these only show ✅ when the service is running):"
 for p in 7100 7200 7300 443; do
   if ss -lntu 2>/dev/null | grep -q ":$p "; then
     echo "   ✅ $p listening"
