@@ -1,43 +1,40 @@
 #!/usr/bin/env bash
-# OP VPS Optimizer - Streaming Edition: rollback
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck disable=SC1091
-. "$HERE/common.sh"
+# ↩️ scripts/rollback.sh - undo OP VPS Optimizer changes (v2.5.0)
+# Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT_DIR/lib/detect.sh"
 
-UDPGW_DROPIN_DIR="/etc/systemd/system/op-badvpn-udpgw.service.d"
-DEEPTUNE_UNIT="/etc/systemd/system/op-deeptune.service"
+[ "$(id -u)" -eq 0 ] || { echo "❌ Run as root (sudo)."; exit 1; }
 
-require_root
+BACKUP_ROOT="/var/backups/op-vps-optimizer"
+BK="$(readlink -f "$BACKUP_ROOT/latest" 2>/dev/null || true)"
+SYSCTL_FILE="/etc/sysctl.d/99-op-optimizer.conf"
+TUNE_BIN="/usr/local/sbin/op-optimizer-qdisc"
+TUNE_UNIT="/etc/systemd/system/op-optimizer-qdisc.service"
+WD_SVC="/etc/systemd/system/op-optimizer-watchdog.service"
+WD_TIMER="/etc/systemd/system/op-optimizer-watchdog.timer"
 
-# Remove the optimizer's files
-rm -f "$OP_SYSCTL_FILE" "$OP_LIMITS_FILE"
-restore_originals
+op_banner
+echo
+echo "↩️  Rolling back OP VPS Optimizer..."
 
-# Remove the MSS clamp rule (repeat in case it was added more than once)
-if command -v iptables >/dev/null 2>&1; then
-  while iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
-        -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do
-    iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN \
-      -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || break
-  done
+systemctl disable --now op-optimizer-watchdog.timer >/dev/null 2>&1
+systemctl disable --now op-optimizer-qdisc.service >/dev/null 2>&1
+rm -f "$WD_TIMER" "$WD_SVC" "$TUNE_UNIT" "$TUNE_BIN" "$SYSCTL_FILE"
+systemctl daemon-reload
+
+if [ -n "$BK" ] && [ -f "$BK/sysctl-before.txt" ]; then
+  echo "♻️  Restoring previous values from $BK ..."
+  while IFS= read -r line; do
+    sysctl -w "$(echo "$line" | sed 's/ *= */=/')" >/dev/null 2>&1
+  done < "$BK/sysctl-before.txt"
+else
+  echo "⚠️  No backup found. Setting congestion control back to cubic."
+  sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1
 fi
 
-# Remove the Alpine boot-time block
-if [ -f /etc/sysctl.conf ]; then
-  sed -i '/# BEGIN op-vps-optimizer/,/# END op-vps-optimizer/d' /etc/sysctl.conf
-fi
+IF="$(ip route show default 2>/dev/null | head -n1 | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+[ -n "$IF" ] && tc qdisc replace dev "$IF" root fq_codel 2>/dev/null
 
-# Remove the watchdog, deep-tune boot service and udpgw auto-restart setting
-if command -v systemctl >/dev/null 2>&1; then
-  systemctl disable --now op-watchdog.timer >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/op-watchdog.service /etc/systemd/system/op-watchdog.timer
-
-  systemctl disable op-deeptune.service >/dev/null 2>&1 || true
-  rm -f "$DEEPTUNE_UNIT"
-
-  rm -f "$UDPGW_DROPIN_DIR/op-restart.conf"
-  rmdir "$UDPGW_DROPIN_DIR" 2>/dev/null || true
-  systemctl daemon-reload
-fi
-
-echo "[+] Rolled back. Reconnect any sessions that feel slow. A reboot restores every default."
+echo "✅ Rollback complete. Network settings are back to their previous values."
+echo "👤 $OP_AUTHOR · $OP_TELEGRAM"
