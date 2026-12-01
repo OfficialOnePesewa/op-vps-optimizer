@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 🚀 scripts/speedtest.sh - measure this VPS's download and upload speed (v2.5.0)
+# 🚀 scripts/speedtest.sh - measure this VPS's download and upload speed (v2.5.1)
 # Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
 # Uses Cloudflare's speed servers. No extra installs needed.
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 . "$ROOT_DIR/lib/detect.sh"
 
 op_banner
