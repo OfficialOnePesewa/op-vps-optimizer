@@ -1,211 +1,135 @@
 #!/usr/bin/env bash
-# OP VPS Optimizer - Streaming Edition: apply tuning
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck disable=SC1091
-. "$HERE/common.sh"
+# ⚡ scripts/optimize.sh - apply tuning and install the watchdog (v2.5.0)
+# Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
+# Does NOT touch ZIVPN, UDP Custom, BadVPN (7100/7200/7300), 3x-ui or Trojan.
+set -uo pipefail
 
-UDPGW_UNIT="op-badvpn-udpgw.service"
-UDPGW_DROPIN_DIR="/etc/systemd/system/$UDPGW_UNIT.d"
-WATCHDOG_SVC="/etc/systemd/system/op-watchdog.service"
-WATCHDOG_TIMER="/etc/systemd/system/op-watchdog.timer"
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT_DIR/lib/detect.sh"
 
-require_root
-detect_os
-ensure_deps
-echo "[*] Detected: $OS_PRETTY (package manager: $PKG)"
-check_virt
-save_originals
+CONF_SRC="$ROOT_DIR/config/99-op-optimizer.conf"
+SYSCTL_FILE="/etc/sysctl.d/99-op-optimizer.conf"
+TUNE_BIN="/usr/local/sbin/op-optimizer-qdisc"
+TUNE_UNIT="/etc/systemd/system/op-optimizer-qdisc.service"
+WD_SVC="/etc/systemd/system/op-optimizer-watchdog.service"
+WD_TIMER="/etc/systemd/system/op-optimizer-watchdog.timer"
+BACKUP_ROOT="/var/backups/op-vps-optimizer"
+BK="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
 
+[ "$(id -u)" -eq 0 ] || { echo "❌ Run as root (sudo)."; exit 1; }
+[ -f "$CONF_SRC" ] || { echo "❌ Missing $CONF_SRC"; exit 1; }
+
+op_banner
+echo
+echo "📋 Detected system:"
+op_show_system
+echo
+
+echo "🔍 Checking kernel and BBR..."
 modprobe tcp_bbr 2>/dev/null || true
-modprobe nf_conntrack 2>/dev/null || true
-if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
-  CC="bbr"
-  QDISC="fq"
-else
-  CC="cubic"
-  QDISC="fq_codel"
-  echo "[!] BBR is not available on this kernel (needs 4.9 or newer). Using cubic."
+AVAIL="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)"
+if ! echo " $AVAIL " | grep -q " bbr "; then
+  echo "❌ BBR is not available in kernel $KERNEL."
+  echo "   Install a kernel with BBR (XanMod gives BBRv3) and run again."
+  exit 1
+fi
+case "$KERNEL" in
+  *xanmod*) echo "🚀 XanMod kernel detected: BBRv3 build." ;;
+  *)        echo "ℹ️  Stock kernel: using BBR (usually BBRv1). BBRv3 needs a kernel that ships it." ;;
+esac
+
+if ! command -v ethtool >/dev/null 2>&1; then
+  echo "📦 Installing ethtool for NIC tuning..."
+  apt-get install -y -qq ethtool >/dev/null 2>&1 || true
 fi
 
-# Size buffers and the connection table by RAM. These are caps, not fixed allocations.
-RAM_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
-if [ "$RAM_MB" -ge 3800 ]; then
-  BUF_MAX=67108864
-  BACKLOG=250000
-elif [ "$RAM_MB" -ge 1800 ]; then
-  BUF_MAX=33554432
-  BACKLOG=125000
+echo "💾 Backing up current settings to $BK ..."
+mkdir -p "$BK"
+sysctl -a 2>/dev/null | grep -E '^(net\.|fs\.|vm\.swappiness)' > "$BK/sysctl-before.txt"
+ip route show default > "$BK/default-route-before.txt" 2>/dev/null
+[ -f "$SYSCTL_FILE" ] && cp -a "$SYSCTL_FILE" "$BK/"
+cp -a /etc/sysctl.conf "$BK/" 2>/dev/null
+ln -sfn "$BK" "$BACKUP_ROOT/latest"
+
+echo "⚡ Applying kernel tuning..."
+install -m 644 "$CONF_SRC" "$SYSCTL_FILE"
+if sysctl -p "$SYSCTL_FILE" > "$BK/sysctl-apply.log" 2>&1; then
+  echo "   ✅ Kernel settings applied"
 else
-  BUF_MAX=16777216
-  BACKLOG=50000
+  echo "   ⚠️  Some keys are not supported by this kernel and were skipped."
+  echo "      Details: $BK/sysctl-apply.log"
 fi
 
-CT_MAX=$((RAM_MB * 256))
-[ "$CT_MAX" -gt 1048576 ] && CT_MAX=1048576
-[ "$CT_MAX" -lt 65536 ] && CT_MAX=65536
-echo "[*] RAM: ${RAM_MB} MB, buffer cap: $((BUF_MAX / 1048576)) MB, conntrack: $CT_MAX"
+echo "🌐 Writing network interface and route tuning..."
+cat > "$TUNE_BIN" <<'EOF'
+#!/bin/sh
+# Applies fq queue, NIC tuning and a larger initial window on the default route.
+# Safe to run repeatedly. Used at boot and by the watchdog.
+DEF=$(ip route show default 2>/dev/null | head -n1)
+IF=$(echo "$DEF" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+[ -n "$IF" ] || exit 0
 
-echo "[*] Writing $OP_SYSCTL_FILE"
-cat > "$OP_SYSCTL_FILE" <<EOF
-# OP VPS Optimizer - Streaming Edition
-# Remove with: op-rollback
+tc qdisc replace dev "$IF" root fq 2>/dev/null
+ip link set dev "$IF" txqueuelen 10000 2>/dev/null
+ethtool -G "$IF" rx 4096 tx 4096 >/dev/null 2>&1 || true
+ethtool -K "$IF" gro on gso on tso on >/dev/null 2>&1 || true
 
-# Congestion control and queueing
-net.core.default_qdisc = $QDISC
-net.ipv4.tcp_congestion_control = $CC
-
-# Socket buffers: high ceilings so fast downloads and uploads are not capped
-net.core.rmem_max = $BUF_MAX
-net.core.wmem_max = $BUF_MAX
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.ipv4.tcp_rmem = 4096 131072 $BUF_MAX
-net.ipv4.tcp_wmem = 4096 65536 $BUF_MAX
-net.core.optmem_max = 65536
-
-# UDP buffers (ZIVPN, UDP Custom, QUIC and udpgw traffic)
-net.ipv4.udp_rmem_min = 16384
-net.ipv4.udp_wmem_min = 16384
-net.core.netdev_budget = 600
-net.core.netdev_budget_usecs = 8000
-
-# Fewer stalls during handshakes and on mobile links
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_no_metrics_save = 1
-net.ipv4.tcp_notsent_lowat = 16384
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_sack = 1
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_moderate_rcvbuf = 1
-net.ipv4.tcp_syncookies = 1
-net.ipv4.tcp_syn_retries = 3
-
-# Keep connections alive through carrier NAT and idle periods
-net.ipv4.tcp_keepalive_time = 120
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 5
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_tw_reuse = 1
-net.netfilter.nf_conntrack_tcp_timeout_established = 86400
-net.netfilter.nf_conntrack_udp_timeout = 120
-net.netfilter.nf_conntrack_udp_timeout_stream = 300
-
-# Connection capacity
-net.core.somaxconn = 4096
-net.core.netdev_max_backlog = $BACKLOG
-net.ipv4.tcp_max_syn_backlog = 8192
-net.ipv4.ip_local_port_range = 10240 65535
-net.netfilter.nf_conntrack_max = $CT_MAX
-fs.file-max = 1048576
+# Larger initial window: faster first data on slow or lossy mobile links
+ROUTE=$(echo "$DEF" | sed 's/ initcwnd [0-9]*//; s/ initrwnd [0-9]*//')
+[ -n "$ROUTE" ] && ip route replace $ROUTE initcwnd 30 initrwnd 30 2>/dev/null || true
+exit 0
 EOF
+chmod +x "$TUNE_BIN"
+"$TUNE_BIN"
 
-echo "[*] Applying settings (no reboot needed)"
-apply_sysctl_file "$OP_SYSCTL_FILE"
-
-# default_qdisc only affects new interfaces. Switch the live default interface now.
-DEV="$(ip -o route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-if [ -n "$DEV" ] && command -v tc >/dev/null 2>&1; then
-  if tc qdisc replace dev "$DEV" root "$QDISC" 2>/dev/null; then
-    echo "[*] $DEV queue set to $QDISC"
-  else
-    echo "[!] could not change queue on $DEV (a reboot will apply it)"
-  fi
-fi
-
-# Clamp TCP MSS through the tunnel so large packets don't get dropped
-echo "[*] Applying TCP MSS clamp for tunnelled traffic"
-if command -v iptables >/dev/null 2>&1; then
-  if ! iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN \
-       -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
-    iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN \
-      -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \
-      && echo "    MSS clamp added" \
-      || echo "    MSS clamp could not be added (iptables error), skipped"
-  else
-    echo "    MSS clamp already present"
-  fi
-else
-  echo "    iptables not found, MSS clamp skipped"
-fi
-
-# Alpine reads boot-time sysctl from /etc/sysctl.conf, so add a marked block there
-if [ "$PKG" = "apk" ] && [ -f /etc/sysctl.conf ]; then
-  sed -i '/# BEGIN op-vps-optimizer/,/# END op-vps-optimizer/d' /etc/sysctl.conf
-  {
-    echo "# BEGIN op-vps-optimizer"
-    cat "$OP_SYSCTL_FILE"
-    echo "# END op-vps-optimizer"
-  } >> /etc/sysctl.conf
-  echo "[*] Alpine: boot-time block added to /etc/sysctl.conf"
-fi
-
-echo "[*] Writing $OP_LIMITS_FILE"
-mkdir -p /etc/security/limits.d
-cat > "$OP_LIMITS_FILE" <<EOF
-*    soft nofile 1048576
-*    hard nofile 1048576
-root soft nofile 1048576
-root hard nofile 1048576
-EOF
-
-# Auto-restart the udpgw service if it crashes
-if command -v systemctl >/dev/null 2>&1 && systemctl cat "$UDPGW_UNIT" >/dev/null 2>&1; then
-  echo "[*] Setting auto-restart for $UDPGW_UNIT"
-  mkdir -p "$UDPGW_DROPIN_DIR"
-  cat > "$UDPGW_DROPIN_DIR/op-restart.conf" <<EOF
+echo "🔁 Making network tuning persist across reboots..."
+cat > "$TUNE_UNIT" <<'EOF'
 [Unit]
-StartLimitIntervalSec=0
+Description=OP VPS Optimizer: queue, NIC and route tuning
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-Restart=always
-RestartSec=2
-EOF
-  systemctl daemon-reload
-  systemctl restart "$UDPGW_UNIT" 2>/dev/null || true
-fi
+Type=oneshot
+ExecStart=/usr/local/sbin/op-optimizer-qdisc
+RemainAfterExit=yes
 
-# Install the watchdog timer (systemd only)
-if command -v systemctl >/dev/null 2>&1; then
-  echo "[*] Installing watchdog timer (runs every 60 seconds)"
-  cat > "$WATCHDOG_SVC" <<EOF
+[Install]
+WantedBy=multi-user.target
+EOF
+
+echo "🛡️  Installing watchdog (checks every 5 minutes)..."
+cat > "$WD_SVC" <<EOF
 [Unit]
 Description=OP VPS Optimizer watchdog
 
 [Service]
 Type=oneshot
-ExecStart=$HERE/watchdog.sh
+ExecStart=$ROOT_DIR/scripts/watchdog.sh
 EOF
-  cat > "$WATCHDOG_TIMER" <<EOF
+cat > "$WD_TIMER" <<'EOF'
 [Unit]
-Description=Run OP VPS Optimizer watchdog every minute
+Description=Run OP VPS Optimizer watchdog every 5 minutes
 
 [Timer]
-OnBootSec=60
-OnUnitActiveSec=60
-AccuracySec=5
-Persistent=true
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=op-optimizer-watchdog.service
 
 [Install]
 WantedBy=timers.target
 EOF
-  systemctl daemon-reload
-  systemctl enable --now op-watchdog.timer >/dev/null 2>&1 \
-    && echo "    watchdog timer active" \
-    || echo "    could not enable watchdog timer"
-else
-  echo "[!] No systemd found. Watchdog timer skipped. Run $HERE/watchdog.sh from cron if needed."
-fi
 
-echo "[*] Checking protected VPN services"
-for p in $OP_PROTECTED_PORTS; do
-  state="$(port_state "$p")"
-  if [ "$state" = "up" ]; then
-    echo "    port $p: up"
-  else
-    echo "    port $p: $state (if this was running before, check your udpgw service)"
-  fi
-done
+systemctl daemon-reload
+systemctl enable --now op-optimizer-qdisc.service >/dev/null 2>&1
+systemctl enable --now op-optimizer-watchdog.timer >/dev/null 2>&1
 
-echo "[+] Optimization applied. Run op-status to verify."
+echo
+echo "🎉 Optimization applied."
+echo "   🚦 Congestion control : $(sysctl -n net.ipv4.tcp_congestion_control)"
+echo "   📦 Default qdisc      : $(sysctl -n net.core.default_qdisc)"
+echo "   🎬 Streaming tuning   : enabled (paced output, thin-stream handling)"
+echo "   📱 Mobile resilience  : enabled (loss recovery, NAT keepalive, MTU black-hole detection)"
+echo "   🛡️  Watchdog           : every 5 minutes (log: /var/log/op-optimizer.log)"
+echo "   📊 Test real speed    : sudo op-speedtest"
+exit 0
