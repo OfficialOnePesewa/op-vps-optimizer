@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# ↩️ scripts/rollback.sh - undo OP VPS Optimizer changes (v2.5.0)
+# ↩️ scripts/rollback.sh - undo OP VPS Optimizer changes (v2.5.1)
 # Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 . "$ROOT_DIR/lib/detect.sh"
 
 [ "$(id -u)" -eq 0 ] || { echo "❌ Run as root (sudo)."; exit 1; }
