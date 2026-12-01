@@ -1,40 +1,38 @@
 #!/usr/bin/env bash
-# OP VPS Optimizer - Streaming Edition: watchdog
-# Runs every minute. Restarts UDPGW only when the service is NOT active,
-# so live sessions are never interrupted. Reapplies tuning if values drift.
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck disable=SC1091
-. "$HERE/common.sh"
+# 🛡️ scripts/watchdog.sh - keeps the tuning active (runs every 5 min via systemd)
+# Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
+set -u
 
-UDPGW_UNIT="op-badvpn-udpgw.service"
-LOG="/var/log/op-watchdog.log"
+LOG="/var/log/op-optimizer.log"
+SYSCTL_FILE="/etc/sysctl.d/99-op-optimizer.conf"
+TUNE_BIN="/usr/local/sbin/op-optimizer-qdisc"
 
-log() {
-  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
-}
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
-# Keep the log small
-if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then
-  tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+# Keep the log small (reset above 1 MB)
+if [ -f "$LOG" ] && [ "$(stat -c%s "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+  : > "$LOG"
 fi
 
-# 1. Restart UDPGW only if it is inactive or failed
-if command -v systemctl >/dev/null 2>&1 && systemctl cat "$UDPGW_UNIT" >/dev/null 2>&1; then
-  if ! systemctl is-active --quiet "$UDPGW_UNIT"; then
-    if systemctl restart "$UDPGW_UNIT" 2>/dev/null; then
-      log "$UDPGW_UNIT was inactive, restarted"
-    else
-      log "$UDPGW_UNIT was inactive, restart failed"
-    fi
-  fi
+[ -f "$SYSCTL_FILE" ] || { log "config missing, watchdog idle"; exit 0; }
+
+# 1) Congestion control and key sysctls
+CC_NOW="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+if [ "$CC_NOW" != "bbr" ]; then
+  log "congestion control drifted to '$CC_NOW', re-applying"
+  sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1
 fi
 
-# 2. Reapply tuning if the optimizer file exists but kernel values drifted
-if [ -f "$OP_SYSCTL_FILE" ]; then
-  want="$(awk -F' = ' '/tcp_congestion_control/ {print $2}' "$OP_SYSCTL_FILE")"
-  have="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
-  if [ -n "$want" ] && [ "$want" != "$have" ]; then
-    sysctl -p "$OP_SYSCTL_FILE" >/dev/null 2>&1
-    log "tuning drifted (cc $have -> $want), reapplied"
-  fi
+# 2) Queue discipline and initial window on the default route
+DEF="$(ip route show default 2>/dev/null | head -n1)"
+IF="$(echo "$DEF" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+if [ -n "$IF" ] && ! tc qdisc show dev "$IF" root 2>/dev/null | grep -q ' fq '; then
+  log "fq queue missing on $IF, re-applying"
+  "$TUNE_BIN"
 fi
+if [ -n "$DEF" ] && ! echo "$DEF" | grep -q 'initcwnd'; then
+  log "initial window missing on default route, re-applying"
+  "$TUNE_BIN"
+fi
+
+exit 0
