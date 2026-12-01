@@ -1,52 +1,38 @@
 #!/usr/bin/env bash
-# OP VPS Optimizer - Streaming Edition: status
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck disable=SC1091
-. "$HERE/common.sh"
+# 📊 scripts/status.sh - health check (v2.5.0)
+# Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$ROOT_DIR/lib/detect.sh"
 
-UDPGW_UNIT="op-badvpn-udpgw.service"
-
-detect_os
-
-echo "== System =="
-echo "OS:       $OS_PRETTY"
-echo "Kernel:   $(uname -r)"
-echo "Pkg mgr:  $PKG"
+op_banner
 echo
-
-echo "== TCP =="
-echo "cc:       $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo n/a)"
-echo "qdisc:    $(sysctl -n net.core.default_qdisc 2>/dev/null || echo n/a)"
-echo "rmem_max: $(sysctl -n net.core.rmem_max 2>/dev/null || echo n/a)"
-echo "wmem_max: $(sysctl -n net.core.wmem_max 2>/dev/null || echo n/a)"
+op_show_system
 echo
+echo "📊 Tuning status"
+echo "🚦 Congestion    : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+echo "📦 Default qdisc : $(sysctl -n net.core.default_qdisc 2>/dev/null)"
+echo "📥 TCP rmem max  : $(sysctl -n net.ipv4.tcp_rmem 2>/dev/null | awk '{print $3}')"
+echo "📤 TCP wmem max  : $(sysctl -n net.ipv4.tcp_wmem 2>/dev/null | awk '{print $3}')"
 
-echo "== Optimizer =="
-if [ -f "$OP_SYSCTL_FILE" ]; then
-  echo "tuning file: installed"
-else
-  echo "tuning file: not installed"
-fi
+DEF="$(ip route show default 2>/dev/null | head -n1)"
+IF="$(echo "$DEF" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+echo "🌐 Interface     : ${IF:-unknown}"
+echo "🔀 Qdisc on iface: $(tc qdisc show dev "$IF" root 2>/dev/null | awk '{print $2}')"
+case "$DEF" in
+  *initcwnd*) echo "📶 Initial window: ✅ active" ;;
+  *)          echo "📶 Initial window: ⚠️  not set" ;;
+esac
+echo "🛡️  Watchdog      : $(systemctl is-active op-optimizer-watchdog.timer 2>/dev/null || echo unknown)"
+
 echo
-
-echo "== Services =="
-if command -v systemctl >/dev/null 2>&1; then
-  if systemctl cat "$UDPGW_UNIT" >/dev/null 2>&1; then
-    echo "udpgw:    $(systemctl is-active "$UDPGW_UNIT")"
+echo "🔌 Protected ports:"
+for p in 7100 7200 7300 443; do
+  if ss -lntu 2>/dev/null | grep -q ":$p "; then
+    echo "   ✅ $p listening"
   else
-    echo "udpgw:    unit not found ($UDPGW_UNIT)"
+    echo "   ⚠️  $p not listening"
   fi
-  if [ -f /etc/systemd/system/op-watchdog.timer ]; then
-    echo "watchdog: $(systemctl is-active op-watchdog.timer)"
-  else
-    echo "watchdog: not installed"
-  fi
-else
-  echo "systemd not found, service checks skipped"
-fi
-echo
-
-echo "== Protected VPN ports =="
-for p in $OP_PROTECTED_PORTS; do
-  echo "port $p: $(port_state "$p")"
 done
+
+echo
+echo "👤 $OP_AUTHOR · $OP_TELEGRAM"
