@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# ⚡ scripts/optimize.sh - apply tuning and install the watchdog (v2.5.0)
+# ⚡ scripts/optimize.sh - apply tuning and install the watchdog (v2.5.1)
 # Author: OfficialOnePesewa · Telegram: @OfficialOnePesewa
 # Does NOT touch ZIVPN, UDP Custom, BadVPN (7100/7200/7300), 3x-ui or Trojan.
 set -uo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 . "$ROOT_DIR/lib/detect.sh"
 
 CONF_SRC="$ROOT_DIR/config/99-op-optimizer.conf"
